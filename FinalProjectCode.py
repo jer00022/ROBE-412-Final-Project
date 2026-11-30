@@ -21,6 +21,7 @@ class Params:
     state: int = 0  # change depending on state
     closest_xy: list = [0.0, 0.0]  # closest block position
     align_flag: bool = False  # flag to indicate if robot is aligned with block
+    target_id: int = 24
 
 
 def step(bot: SmartBotType, params: Params, states: State) -> None:
@@ -76,25 +77,28 @@ def step(bot: SmartBotType, params: Params, states: State) -> None:
     ang_vel = None
 
     ## Look for Hexes and determing closest one
+    ## Look for Blocks and determine closest one with correct ID
     closest_index = None
+    matching_indices = []
 
     if sensors.seen_blocks is not None:
         poses = sensors.seen_blocks.poses
+        ids = sensors.seen_blocks.marker_ids
+        target_id = params.target_id
 
-        if len(poses) > 0:
-            closest_index = min(
-                range(len(poses)), key=lambda i: math.hypot(poses[i].x, poses[i].y)
-            )
+        matching_indices = [i for i in range(len(poses)) if ids[i] == target_id]
+
+        if len(matching_indices) > 0:
+            closest_index = min(matching_indices, key=lambda i: math.hypot(poses[i].x, poses[i].y))
 
             params.closest_xy = [poses[closest_index].x, poses[closest_index].y]
-
     ## FINITE STATE MACHINE
     match params.state:
         case 0:  # Scanning For Blocks Initially If none Detected in correct direction
             print('Scanning for Blocks')
 
             num_hexes = len(sensors.seen_blocks.poses) if sensors.seen_blocks is not None else 0
-            if num_hexes > 0 and params.closest_xy[0] < 0:
+            if closest_index is not None and params.closest_xy[0] < 0:
                 print(f'Found {num_hexes} hexes in correct direction')
                 params.state = 1  # Change state to driving to block
             else:  # Scan slowly left and right to find hexes
@@ -103,11 +107,12 @@ def step(bot: SmartBotType, params: Params, states: State) -> None:
 
         case 1:  # Driving to Block while can see tag
             num_hexes = len(sensors.seen_blocks.poses) if sensors.seen_blocks is not None else 0
-            if num_hexes > 0 and params.closest_xy[0] < 0:
+            if closest_index is not None and params.closest_xy[0] < 0:
                 print('Driving to Block')
 
-                goal_x = sensors.seen_blocks.poses[0].x
-                goal_y = sensors.seen_blocks.poses[0].y
+                if closest_index is not None:
+                    goal_x = sensors.seen_blocks.poses[closest_index].x
+                    goal_y = sensors.seen_blocks.poses[closest_index].y
 
                 # current_x = sensors.odom.x
                 # current_y = sensors.odom.y
@@ -155,8 +160,9 @@ def step(bot: SmartBotType, params: Params, states: State) -> None:
             print('Starting to follow leader')
 
     # If no commands sent make velocities zero
-    if lin_vel is None or ang_vel is None:
+    if lin_vel is None:
         lin_vel = 0.0
+    if ang_vel is None:
         ang_vel = 0.0
 
     # Limit commands to expected SmartBot range
