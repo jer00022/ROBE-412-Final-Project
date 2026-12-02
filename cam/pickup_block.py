@@ -40,7 +40,7 @@ class PickupBlock:
     def start(self):
         """Start a new pickup or reset for another attempt"""
         # SHould reset when aruco detected in taht camera gain NOTE TO SELF
-        self.state = 'CLOSE'
+        self.state = 'INTERMEDIATE'  # 'CLOSE'
         self.status = 'RUNNING'
         self.state_started = None
 

@@ -1,6 +1,5 @@
-"""Follow a moving leader tag using forward distance and heading p control"""
+"""Follow a moving leader tag using gap control and pure pursuit."""
 
-# NEED TO GET IT TO TURN AND MOVE AT SAME TIME FOR SOME REASON IT WONT
 import math
 from dataclasses import dataclass
 from time import monotonic, sleep, time
@@ -11,22 +10,28 @@ from smartbot_irl import Command, SensorData, SmartBot
 @dataclass
 class FollowParams:
     target_id: int = 25  # leader target id
-    desired_distance: float = 0.375  # middle of .25 to .5 required following distance
-    distance_tol: float = 0.02
+    desired_distance: float = 0.25  # middle of .25 to .5 required following distance
+    distance_tol: float = 0.02  # Reverse only if closer than this tolerance.
 
     distance_offset: float = 0.0
-    minimum_distance: float = 0.25  # Stop all motion at/below this calibrated gap.
+    minimum_distance: float = 0.2  # Stop all motion at/below this calibrated gap.
 
-    linear_gain: float = 4
-    rotational_gain: float = 3
-    heading_tol: float = 0.3
-    max_speed: float = 1  # m/s
-    max_turn: float = 0.75  # rad/s
+    linear_gain: float = 1.5
+    rotational_gain: float = 2
+    heading_tol: float = 0.01
+    max_speed: float = 0.5  # m/s
+    max_turn: float = 0.8  # rad/s
 
     lost_wait: float = 0.5  # Stop briefly before beginning a search, seconds.
     search_speed: float = 0.15  # Rotate in place to reacquire, rad/s.
     search_timeout: float = 15.0  # Maximum continuous time without a target.
     max_reverse_speed: float = 0.15  # m/s
+    dropout_hold: float = 1  # seconds
+    steering_gain: float = 6
+
+    spiral_speed: float = 0.05
+    spiral_start_radius: float = 0.10
+    spiral_max_radius: float = 0.30
 
 
 class Follow:
@@ -43,6 +48,9 @@ class Follow:
         self.target_visible = False
         self.in_distance_band = False
         self.too_close = False
+        self.last_linear = 0.0
+        self.last_angular = 0.0
+        self.acquired_leader = False
 
     def start(self) -> None:
         self.state = 'WAITING'
@@ -56,6 +64,9 @@ class Follow:
         self.target_visible = False
         self.in_distance_band = False
         self.too_close = False
+        self.acquired_leader = False
+        self.last_linear = 0.0
+        self.last_angular = 0.0
 
     def update(self, sensors: SensorData) -> tuple[Command, str]:
         """Run once per cycle"""
@@ -80,62 +91,76 @@ class Follow:
                     break
 
         self.target_visible = target is not None
-        self.in_distance_band = False
-        if target is None:
-            self.distance = math.nan
-            self.distance_error = math.nan
-            self.heading_error = math.nan
 
+        if target is None:
             if self.missing_since is None:
                 self.missing_since = now
 
-            if now - self.missing_since >= p.search_timeout:
+            missing_time = now - self.missing_since
+            self.in_distance_band = False
+
+            if missing_time >= p.search_timeout:
                 self.state = 'FAILED'
                 self.status = 'FAILED'
-                self.reason = 'Leader tag not reacquired before timeout'
-                print(self.reason)
-            else:
+                self.reason = (
+                    f'Front tag {p.target_id} lost'
+                    if self.acquired_leader
+                    else f'Front tag {p.target_id} never acquired after pickup'
+                )
+
+            elif not self.acquired_leader:
                 self.state = 'SEARCH'
-                cmd.angular_vel = self.search_direction * min(p.search_speed, p.max_turn)
+                radius = min(
+                    p.spiral_max_radius,
+                    p.spiral_start_radius + 0.015 * missing_time,
+                )
+                speed = min(p.spiral_speed, p.max_speed, p.max_turn * radius)
+                cmd.linear_vel = speed
+                cmd.angular_vel = speed / radius
+
+            elif missing_time < p.dropout_hold:
+                self.state = 'HOLD'
+                scale = 1.0 - missing_time / p.dropout_hold
+                cmd.linear_vel = self.last_linear * scale
+                cmd.angular_vel = self.last_angular * scale
+
+            else:
+                self.state = 'WAITING'
 
             return cmd, self.status
 
+        # A valid front detection reaches this line.
+        self.acquired_leader = True
+
         self.missing_since = None
-        self.distance = math.hypot(target.x, target.y) - p.distance_offset
-        self.distance_error = self.distance - p.desired_distance
-        self.heading_error = math.atan2(target.y, target.x)
-        self.in_distance_band = 0.25 <= self.distance <= 0.50
-
-        # Remember which way to search if the tag disappears.
-        if abs(self.heading_error) > p.heading_tol:
-            self.search_direction = 1.0 if self.heading_error > 0.0 else -1.0
-
-        # Check proximity before assigning any movement.
-        self.too_close = self.distance <= p.minimum_distance
         self.state = 'TRACK'
 
-        # Turn toward the leader, including while backing away.
-        if abs(self.heading_error) > p.heading_tol:
-            cmd.angular_vel = max(
-                -p.max_turn,
-                min(p.max_turn, p.rotational_gain * self.heading_error),
-            )
+        x = target.x
+        y = target.y
+        range_sq = x * x + y * y
 
-        # Signed P control:
-        # too far -> forward; too close -> backward.
-        if abs(self.distance_error) > p.distance_tol:
-            speed = p.linear_gain * self.distance_error
+        self.distance = math.sqrt(range_sq) - p.distance_offset
+        self.distance_error = self.distance - p.desired_distance
+        self.heading_error = math.atan2(y, x)
+        self.in_distance_band = 0.25 <= self.distance <= 0.50
+        self.too_close = self.distance <= p.minimum_distance
 
-            cmd.linear_vel = max(
-                -p.max_reverse_speed,
-                min(p.max_speed, speed),
-            )
+        speed = 0.0
+        turn = 0.0
 
-            # Reduce forward speed on sharp turns.
-            # Keep reverse available when backing away from a close leader.
-        # if cmd.linear_vel > 0.0:
-        #   cmd.linear_vel *= max(0.0, math.cos(self.heading_error))
+        if not self.too_close and self.distance_error > 0.0:
+            curvature = p.steering_gain * 2.0 * y / range_sq
+            speed = min(p.max_speed, p.linear_gain * self.distance_error)
 
+            if curvature != 0.0:
+                speed = min(speed, p.max_turn / abs(curvature))
+
+            turn = speed * curvature
+
+        cmd.linear_vel = speed
+        cmd.angular_vel = turn
+        self.last_linear = speed
+        self.last_angular = turn
         return cmd, self.status
 
 

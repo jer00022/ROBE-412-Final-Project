@@ -16,24 +16,25 @@ from smartbot_irl import Command, SensorData, SmartBot
 @dataclass
 class ApproachParams:
     # Distances in m, angles in rad, time in s
-    stop_distance: float = 0.125  # Desired marker distance from origin (smartbot radius?)
-    distance_tol: float = 0.01  # allowed stopping error
-    lateral_tol: float = 0.015  # allowed sideways error
+    stop_distance: float = 0.1  # Desired marker distance from origin (smartbot radius?)
+    distance_tol: float = 0.008  # allowed stopping error
+    lateral_tol: float = 0.008  # allowed sideways error
 
-    linear_gain: float = 0.8  # higher = faster motion
-    heading_gain: float = 0.8
-    max_speed: float = 0.5  # m/s
-    max_turn: float = 0.5  # turning rate limit
+    linear_gain: float = 0.6  # higher = faster motion
+    heading_gain: float = 0.6
+    max_speed: float = 0.25  # m/s
+    max_turn: float = 0.8  # turning rate limit
     heading_gate: float = 0.12  # only reverse when roughly aligned
 
     settle_time: float = 0.5  # remain stopped inside tolerance before success
-    timeout: float = 45.0  # includes waiting for initial detection
+    timeout: float = 90.0  # includes waiting for initial detection
     marker_id: int | None = None
 
-    alignment_distance: float = 0.2  # distance outward from marker
+    alignment_distance: float = 0.3  # distance outward from marker
     alignment_tol: float = 0.01
-    rotation_tol: float = 0.03
+    rotation_tol: float = 0.01
     alignment_speed: float = 0.6  # slow forward positioning speed
+    steering_gain: float = 1.25
 
 
 def wrap_angle(angle: float) -> float:
@@ -183,6 +184,7 @@ class ApproachBlock:
                 return cmd, self.status
 
             case 'ROTATE_TO_ALIGN' | 'DRIVE_TO_ALIGN':
+                p = self.params
                 point = self.alignment_point
                 if point is None:
                     return self._fail('No alignment point')
@@ -191,31 +193,28 @@ class ApproachBlock:
                 dy = point[1] - odom.y
                 distance = math.hypot(dx, dy)
 
-                if distance <= self.params.alignment_tol:
+                if distance <= p.alignment_tol:
                     self.state = 'ROTATE_TO_BOX'
                     return cmd, self.status
 
+                # The rear faces the point when the front points away from it.
                 desired_yaw = math.atan2(-dy, -dx)
-                error = wrap_angle(desired_yaw - odom.yaw)
+                rear_error = wrap_angle(desired_yaw - odom.yaw)
 
+                # Begin reversing within 6 degrees. Once moving, allow up to
+                # 20 degrees before stopping to re-aim.
                 if self.state == 'ROTATE_TO_ALIGN':
-                    if abs(error) <= self.params.rotation_tol:
+                    if abs(rear_error) <= math.radians(6):
                         self.state = 'DRIVE_TO_ALIGN'
-                    else:
-                        cmd.angular_vel = max(
-                            -self.params.max_turn,
-                            min(self.params.max_turn, self.params.heading_gain * error),
-                        )
+                elif abs(rear_error) >= math.radians(20):
+                    self.state = 'ROTATE_TO_ALIGN'
 
-                else:
-                    # Stop translating and realign if the heading drifts.
-                    if abs(error) > self.params.rotation_tol:
-                        self.state = 'ROTATE_TO_ALIGN'
-                    else:
-                        cmd.linear_vel = -min(
-                            self.params.alignment_speed,
-                            self.params.linear_gain * distance,
-                        )
+                turn = p.heading_gain * rear_error
+                cmd.angular_vel = max(-p.max_turn, min(p.max_turn, turn))
+
+                if self.state == 'DRIVE_TO_ALIGN':
+                    speed = min(0.12, p.max_speed, p.linear_gain * distance)
+                    cmd.linear_vel = -speed
 
                 return cmd, self.status
 
@@ -276,17 +275,32 @@ class ApproachBlock:
                     return cmd, self.status
 
                 self.settled = None
-                # Angular P control limited in both directions
-                turn = self.params.heading_gain * self.heading_error
-                cmd.angular_vel = max(-self.params.max_turn, min(self.params.max_turn, turn))
+                p = self.params
 
-                # Linear P control slows as distance decreases
-                if (
-                    self.remaining > self.params.distance_tol
-                    and abs(self.heading_error) < self.params.heading_gate
-                ):
-                    speed = min(self.params.max_speed, self.params.linear_gain * self.remaining)
-                    cmd.linear_vel = -speed
+                # Signed sideways displacement of the robot from the pickup line.
+                # pickup_yaw points outward from the box along the desired line.
+                cross_track = dx * math.sin(pickup_yaw) - dy * math.cos(pickup_yaw)
+
+                if self.remaining > p.distance_tol:
+                    # Angle the reversing robot back toward the pickup line.
+                    # A robot left of the line needs its rear to move right.
+                    correction = math.atan2(cross_track, 0.08)
+                    correction = max(-0.20, min(0.20, correction))
+                    desired_yaw = pickup_yaw + correction
+                    steering_error = wrap_angle(desired_yaw - odom.yaw)
+
+                    if abs(steering_error) < p.heading_gate:
+                        speed = min(0.12, p.max_speed, p.linear_gain * self.remaining)
+                        cmd.linear_vel = -speed
+                else:
+                    # At pickup depth, square up before allowing the arm to move.
+                    steering_error = self.heading_error
+
+                    if abs(steering_error) <= p.rotation_tol and abs(by) > p.lateral_tol:
+                        return self._fail('At pickup depth but off-center')
+
+                turn = p.heading_gain * steering_error
+                cmd.angular_vel = max(-p.max_turn, min(p.max_turn, turn))
 
             case _:
                 return self._fail(f'Unknown approach state: {self.state}')
