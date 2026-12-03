@@ -14,7 +14,7 @@ class FollowParams:
     distance_tol: float = 0.02  # Reverse only if closer than this tolerance.
 
     distance_offset: float = 0.0
-    minimum_distance: float = 0.2  # Stop all motion at/below this calibrated gap.
+    minimum_distance: float = 0.25  # Stop all motion at/below this calibrated gap.
 
     linear_gain: float = 1.5
     rotational_gain: float = 2
@@ -24,7 +24,7 @@ class FollowParams:
 
     lost_wait: float = 0.5  # Stop briefly before beginning a search, seconds.
     search_speed: float = 0.15  # Rotate in place to reacquire, rad/s.
-    search_timeout: float = 15.0  # Maximum continuous time without a target.
+    search_timeout: float = 180.0  # Maximum continuous time without a target.
     max_reverse_speed: float = 0.15  # m/s
     dropout_hold: float = 1  # seconds
     steering_gain: float = 6
@@ -108,24 +108,27 @@ class Follow:
                     else f'Front tag {p.target_id} never acquired after pickup'
                 )
 
-            elif not self.acquired_leader:
-                self.state = 'SEARCH'
-                radius = min(
-                    p.spiral_max_radius,
-                    p.spiral_start_radius + 0.015 * missing_time,
-                )
-                speed = min(p.spiral_speed, p.max_speed, p.max_turn * radius)
-                cmd.linear_vel = speed
-                cmd.angular_vel = speed / radius
-
-            elif missing_time < p.dropout_hold:
+            elif self.acquired_leader and missing_time < p.dropout_hold:
                 self.state = 'HOLD'
                 scale = 1.0 - missing_time / p.dropout_hold
                 cmd.linear_vel = self.last_linear * scale
                 cmd.angular_vel = self.last_angular * scale
 
             else:
-                self.state = 'WAITING'
+                self.state = 'SEARCH'
+
+                # Start each spiral at its smallest radius.
+                search_time = missing_time
+                if self.acquired_leader:
+                    search_time -= p.dropout_hold
+
+                radius = min(
+                    p.spiral_max_radius,
+                    p.spiral_start_radius + 0.015 * search_time,
+                )
+                speed = min(p.spiral_speed, p.max_speed, p.max_turn * radius)
+                cmd.linear_vel = speed
+                cmd.angular_vel = speed / radius
 
             return cmd, self.status
 
